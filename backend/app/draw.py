@@ -7,9 +7,10 @@ import asyncio
 import json
 import re
 import time
+import uuid
 from pathlib import Path
 
-from . import engine, film, llm, prompts, settings, store, styles, thumbs
+from . import task_config, engine, film, history, llm, prompts, store, styles, thumbs
 from .jobs import Job, manager
 from .llm import Msg
 
@@ -53,23 +54,52 @@ async def build_logos(d: Path, pid: str) -> None:
 
 async def save_code(job: Job | None, d: Path, proj: str, page_id: str, code: str) -> tuple[bool, str]:
     """Write pages/<id>.js, register what it declares. → (ok, problem)"""
+    history.resource('page', page_id)
     code = clean_code(code)
     if not re.search(r"ENGINE\.visual\(\s*['\"]" + re.escape(page_id) + r"['\"]", code):
         return False, f"the file must define the page with ENGINE.visual('{page_id}', (P) => {{ … }})"
     f = film.page_dir(d) / f"{page_id}.js"
     f.parent.mkdir(exist_ok=True)
-    f.write_text(code, "utf-8")
-    extras, logos = film.parse_declares(code)
-    store.set_page(proj, page_id, extras=extras, logos=logos)
-    if logos:
-        try:
-            await build_logos(d, proj)
-        except engine.ToolError as e:
-            if job:
-                job.log(f"{page_id}: {e}", "warn")
-    await film.apply_meta(d, proj)
-    err = await engine.syntax_check(f)
-    return (False, f"syntax error:\n{err}") if err else (True, "")
+    # Validate a temporary file first: rejected code must not replace a working page.
+    candidate = f.with_name(f'.{page_id}-{uuid.uuid4().hex}.js')
+    try:
+        candidate.write_text(code, 'utf-8')
+        err = await engine.syntax_check(candidate)
+        if err:
+            return False, f"syntax error:\n{err}"
+    finally:
+        candidate.unlink(missing_ok=True)
+    key = history.resource('page', page_id)
+    if f.exists():
+        history.record(d, key, f.read_text('utf-8'), '覆盖前保留')
+    history.record(d, key, code, '生成 / 修改画面' if job else '保存画面')
+    previous = f.read_text('utf-8') if f.exists() else None
+    previous_state = store.get(proj).get('pages', {}).get(page_id)
+    try:
+        history.atomic_text(f, code)
+        extras, logos = film.parse_declares(code)
+        store.set_page(proj, page_id, extras=extras, logos=logos)
+        if logos:
+            try:
+                await build_logos(d, proj)
+            except engine.ToolError as e:
+                if job:
+                    job.log(f"{page_id}: {e}", "warn")
+        await film.apply_meta(d, proj)
+    except BaseException:
+        if previous is None:
+            f.unlink(missing_ok=True)
+        else:
+            history.atomic_text(f, previous)
+        def rollback(project):
+            states = project.setdefault('pages', {})
+            if previous_state is None:
+                states.pop(page_id, None)
+            else:
+                states[page_id] = previous_state
+        store.update(proj, rollback)
+        raise
+    return True, ""
 
 
 async def run_check(d: Path, proj: str, page_id: str, sb: dict | None, rnd: int, determinism: bool = False) -> dict:
@@ -110,7 +140,7 @@ async def draw_one(job: Job, page_id: str, *, change: str = "", fresh: bool = Tr
     proj = job.pid
     d = store.pdir(proj)
     p = store.get(proj)
-    cfg = settings.load()
+    cfg = task_config.current()
     vision = bool(cfg["llm"].get("vision"))
     use_review = vision and cfg["pipeline"].get("review", True)
     rounds = max(1, int(cfg["pipeline"].get("page_rounds") or 3))

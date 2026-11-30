@@ -4,6 +4,8 @@ import {
 } from 'lucide-react';
 import { api, fmtTime, P, type Beat, type Issue, type Storyboard } from '../../api';
 import { Code, DirectorNote, Empty, PageHeader, Panel, toast } from '../../ui';
+import { useDraft } from '../../drafts';
+import VersionHistory from '../VersionHistory';
 import { useProject } from '../Workspace';
 
 export function Issues({ items }: { items: Issue[] }) {
@@ -40,6 +42,14 @@ const emptyBeat = (): Beat => ({ at: 'c0', object: '', action: '', camera: '', t
 const BEAT_KEYS = ['at', 'object', 'action', 'camera', 'text'] as const;
 const BEAT_LABELS = ['落点', '画什么', '怎么动', '镜头', '上屏文字'];
 
+type StoryDraft = { sb: Storyboard | null; mode: 'edit' | 'json'; raw: string };
+function isStoryDraft(value: unknown): value is StoryDraft {
+  const d = value as StoryDraft | null;
+  return !!d && (d.mode === 'edit' || d.mode === 'json') && typeof d.raw === 'string'
+    && !!d.sb && Array.isArray(d.sb.pages) && d.sb.pages.every((p) => !!p && typeof p.section === 'string' && Array.isArray(p.beats)
+      && p.beats.every((b) => !!b && ['at', 'object', 'action', 'camera', 'text'].every((k) => b[k as keyof Beat] === undefined || typeof b[k as keyof Beat] === 'string')));
+}
+
 export default function StoryboardStep() {
   const { p, reload, run, busy } = useProject();
   // the copy being edited; while viewing, the page shows p.storyboard itself (a copy synced by an effect lags one
@@ -48,11 +58,23 @@ export default function StoryboardStep() {
   const [mode, setMode] = useState<'view' | 'edit' | 'json'>('view');
   const [raw, setRaw] = useState('');
   const [fb, setFb] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [editBase, setEditBase] = useState('');
+  const serverBase = JSON.stringify(p.storyboard);
+  const dirty = mode === 'edit' ? JSON.stringify(sb) !== editBase : mode === 'json' && raw !== JSON.stringify(p.storyboard, null, 2);
+  const draft = useDraft<StoryDraft>({ id: `${p.id}:storyboard`,
+    value: { sb: sb ?? p.storyboard, mode: mode === 'json' ? 'json' : 'edit', raw }, base: editBase || serverBase, dirty,
+    valid: isStoryDraft, restore: (d) => { setSb(d.sb); setMode(d.mode); setRaw(d.raw); setEditBase(serverBase); } });
+  const cancel = () => {
+    if (dirty && !confirm('确定丢弃未保存的分镜修改？')) return;
+    draft.clear(); setMode('view'); setSb(null);
+  };
 
-  if (!p.storyboard) {
+  if (!p.storyboard && !sb) {
     return (
       <div className="stack">
-        <PageHeader eyebrow="第 2 步" title="分镜" />
+        <PageHeader eyebrow="第 2 步" title="分镜" actions={<VersionHistory pid={p.id} kind="storyboard" disabled={busy} onRestored={reload} />} />
+        {draft.notice}
         <Empty icon={<LayoutList />} title={busy ? '导演正在写分镜…' : '还没有分镜'} actions={
           <button className="primary large" disabled={busy} onClick={() => run('storyboard/generate')}>{busy ? '有任务在跑…' : <>生成分镜<ArrowRight /></>}</button>}>
           分镜决定每一页讲什么、画什么。导演会根据素材和主题先写一版，你确认后才继续往下做。
@@ -61,32 +83,35 @@ export default function StoryboardStep() {
     );
   }
   const save = async (next: Storyboard) => {
+    if (saving || busy) return;
+    setSaving(true);
     try {
       await api.put(`${P(p.id)}/storyboard`, { storyboard: next });
       toast.ok('分镜已保存');
-      setMode('view');
+      draft.clear(); setMode('view'); setSb(null);
       await reload();
-    } catch (e) { toast.err(e); }
+    } catch (e) { toast.err(e); } finally { setSaving(false); }
   };
   const edit = (fn: (s: Storyboard) => void) => {
     const n = structuredClone(sb ?? p.storyboard!) as Storyboard;
     fn(n);
     setSb(n);
   };
-  const s = (mode === 'edit' && sb) || p.storyboard;
+  const s = (mode === 'edit' && sb) || p.storyboard || sb!;
   const approved = p.storyboard_status === 'approved';
   const nBeats = s.pages.reduce((n, pg) => n + pg.beats.length, 0);
 
   const actions = mode === 'view' ? <>
-    <button className="ghost" onClick={() => { setRaw(JSON.stringify(p.storyboard, null, 2)); setMode('json'); }}><Braces />JSON</button>
-    <button onClick={() => { setSb(structuredClone(p.storyboard)); setMode('edit'); }}><Pencil />编辑</button>
+    <VersionHistory pid={p.id} kind="storyboard" disabled={busy} onRestored={reload} />
+    <button className="ghost" onClick={() => { setEditBase(serverBase); setRaw(JSON.stringify(p.storyboard, null, 2)); setMode('json'); }}><Braces />JSON</button>
+    <button onClick={() => { setEditBase(serverBase); setSb(structuredClone(p.storyboard)); setMode('edit'); }}><Pencil />编辑</button>
     <button disabled={busy} onClick={() => confirm('重新生成会覆盖当前分镜，确定？') && run('storyboard/generate')}><RefreshCw />重新生成</button>
     {!approved && <button className="primary" disabled={busy} onClick={() => api.post(`${P(p.id)}/storyboard/approve`).then(() => run('script/generate'))}><Check />确认分镜，写口播</button>}
     {approved && <button className="primary" disabled={busy} onClick={() => p.overview.script && !confirm('已经有口播了，按分镜重写会覆盖它，确定？') ? null : run('script/generate')}>
       {p.overview.script ? <><RefreshCw />按分镜重写口播</> : <>写口播<ArrowRight /></>}</button>}
   </> : <>
-    <button onClick={() => { setMode('view'); setSb(null); }}><X />取消</button>
-    <button className="primary" onClick={() => {
+    <button onClick={cancel}><X />取消</button>
+    <button className="primary" disabled={busy || saving} onClick={() => {
       if (mode === 'json') { try { save(JSON.parse(raw)); } catch (e) { toast.err(`JSON 格式不对：${(e as Error).message}`); } }
       else save(s);
     }}><Check />保存</button>
@@ -94,6 +119,8 @@ export default function StoryboardStep() {
 
   return (
     <div className="stack">
+      {draft.notice}
+      <fieldset className="editor-fieldset stack" disabled={saving || draft.pending}>
       <PageHeader eyebrow="第 2 步 · 分镜" title={s.title} sticky={mode !== 'view'}
         badge={approved ? <span className="tag ok lg"><Check />已确认</span> : <span className="tag warn lg dot">待你确认</span>}
         desc={s.summary} actions={actions} />
@@ -107,7 +134,7 @@ export default function StoryboardStep() {
       {p.storyboard_report && mode === 'view' && <DirectorNote>{p.storyboard_report}</DirectorNote>}
       {mode === 'view' && <Issues items={p.storyboard_issues} />}
 
-      {mode === 'json' ? <Code value={raw} onChange={setRaw} lang="json" height="68vh" /> : (
+      {mode === 'json' ? <Code value={raw} readOnly={saving || draft.pending} onChange={setRaw} lang="json" height="68vh" /> : (
         <div className="stack" style={{ gap: 12 }}>
           {s.pages.map((pg, pi) => (
             <article key={pi} className={`scene ${pg.core ? 'core' : ''}`}>
@@ -167,6 +194,7 @@ export default function StoryboardStep() {
           </div>
         </div>
       )}
+      </fieldset>
     </div>
   );
 }

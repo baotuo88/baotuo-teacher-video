@@ -62,6 +62,9 @@ export const coverThumb = (p: { id: string; cover?: string; thumbs?: Record<stri
 export interface JobSummary {
   id: string; kind: string; label: string; status: 'running' | 'done' | 'failed' | 'cancelled';
   started: number; ended: number | null; error: string; result: string;
+  config_snapshot?: { settings: { llm: Omit<Settings['llm'], 'api_key'>; tts: Omit<Tts, 'openai_api_key'>;
+    render: Settings['render']; pipeline: Settings['pipeline']; preferences: string };
+    prompt_version: string; options: Record<string, unknown>; project?: { style: string; lang: string; duration: number } };
   progress: { done?: number; total?: number; phase?: string; page?: string };
 }
 export interface JobLog extends JobSummary { lines: { t: number; level: string; msg: string }[]; next: number }

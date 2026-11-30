@@ -1,6 +1,6 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, Link, NavLink, Route, Routes, useLocation } from 'react-router-dom';
+import { createBrowserRouter, RouterProvider, Link, NavLink, Route, Routes, useLocation } from 'react-router-dom';
 import { KeyRound, LayoutGrid, LogOut, Settings } from 'lucide-react';
 import { api } from './api';
 import Projects from './pages/Projects';
@@ -69,7 +69,7 @@ function App() {
   if (!auth) return null;
   if (auth.enabled && !auth.ok) return <><Login onOk={check} /><ToastHost /></>;
   return (
-    <BrowserRouter>
+    <>
       <Top auth={auth} onLogout={() => api.post('/api/auth/logout').then(check)} />
       <Routes>
         <Route path="/" element={<Projects />} />
@@ -78,8 +78,9 @@ function App() {
         <Route path="*" element={<div className="notfound"><b>404</b>没有这个页面<Link to="/">回到项目</Link></div>} />
       </Routes>
       <ToastHost />
-    </BrowserRouter>
+    </>
   );
 }
 
-createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);
+const router = createBrowserRouter([{ path: '*', element: <App /> }]);
+createRoot(document.getElementById('root')!).render(<StrictMode><RouterProvider router={router} /></StrictMode>);

@@ -8,7 +8,7 @@ import re
 import time
 from pathlib import Path
 
-from . import draw, engine, film, llm, output_check, plan, prompts, settings, store, styles, thumbs, voice
+from . import task_config, draw, engine, film, llm, output_check, plan, prompts, store, styles, thumbs, voice
 from .jobs import Job, Stop, manager
 from .llm import Msg
 
@@ -29,7 +29,7 @@ async def voice_job(job: Job) -> str:
     n = sum(len(pg.get("cues") or []) for pg in pages)
     who = cfg["voice"] if cfg["provider"] == "edge" else f"{cfg['openai_model']} / {cfg['openai_voice']}"
     job.log(f"配音 {n} 句 · {cfg['provider']} · {who} · 语速 {cfg.get('speed')}")
-    stats = await voice.voice_film(d, job.pid, p, settings.load()["tts"], job.log, job.set_progress)
+    stats = await voice.voice_film(d, job.pid, p, task_config.current()["tts"], job.log, job.set_progress)
     store.update(job.pid, {"voice_sig": voice.signature(pages), "voice_speaker": stats["speaker"], "voice_stats": stats})
     await film.apply_meta(d, job.pid)
     await engine.script_tool(d)       # 口播脚本.md and 字幕.srt on the real timeline
@@ -54,7 +54,7 @@ async def render_job(job: Job, fps: int | None = None, workers: int | None = Non
                      draft: bool = False) -> str:
     d = store.pdir(job.pid)
     p = store.get(job.pid)
-    cfg = settings.load()["render"]
+    cfg = task_config.current()["render"]
     fps = int(fps or (24 if draft else cfg["fps"]))
     workers = int(workers or cfg["workers"])
     pages = await film.read_pages(d)

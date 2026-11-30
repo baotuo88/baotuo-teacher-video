@@ -7,7 +7,9 @@ import json
 import re
 from pathlib import Path
 
-from . import config, engine, settings, store, styles, vector_assets, voice
+from fastapi import HTTPException
+
+from . import task_config, config, engine, history, store, styles, vector_assets, voice
 
 _locks: dict[str, asyncio.Lock] = {}
 
@@ -23,7 +25,7 @@ def lock(pid: str) -> asyncio.Lock:
 
 
 def tts_cfg(p: dict) -> dict:
-    return voice.cfg_for(p, settings.load()["tts"])
+    return voice.cfg_for(p, task_config.current()["tts"])
 
 
 def voiced(p: dict) -> bool:
@@ -45,7 +47,13 @@ def read_storyboard(d: Path) -> dict | None:
 
 
 def write_storyboard(d: Path, sb: dict) -> None:
-    (d / "storyboard.json").write_text(json.dumps(sb, ensure_ascii=False, indent=2), "utf-8")
+    content = history.json_content(sb)
+    old = read_storyboard(d)
+    if old is not None:
+        history.record(d, 'storyboard', history.json_content(old), '覆盖前保留')
+    # Record first, so a versioning failure cannot destroy the previous document.
+    history.record(d, 'storyboard', content, '保存分镜')
+    history.atomic_text(d / 'storyboard.json', content)
 
 
 def page_dir(d: Path) -> Path:
@@ -84,6 +92,20 @@ async def read_pages(d: Path) -> list:
         return []
 
 
+def validate_pages(pages) -> None:
+    if not isinstance(pages, list) or not pages:
+        raise HTTPException(400, '口播必须包含至少一页')
+    ids = set()
+    for pg in pages:
+        if not isinstance(pg, dict) or not isinstance(pg.get('id'), str) or not history.PAGE_ID.fullmatch(pg['id']):
+            raise HTTPException(400, '页面 ID 只能包含字母、数字、下划线和连字符')
+        if pg['id'] in ids:
+            raise HTTPException(400, '页面 ID 不能重复')
+        ids.add(pg['id'])
+        if not isinstance(pg.get('cues'), list) or not all(isinstance(c, str) or (isinstance(c, dict) and isinstance(c.get('t'), str)) for c in pg['cues']):
+            raise HTTPException(400, '每页 cues 应该是口播文字数组')
+
+
 def bgm_sfx(p: dict, pages: list) -> dict | None:
     b = p.get("bgm")
     if not b or not pages:
@@ -92,11 +114,21 @@ def bgm_sfx(p: dict, pages: list) -> dict | None:
             "vol": float(b.get("vol", -20)), "fin": 1.5, "fout": 2.5, "duck": float(b.get("duck", 6)), "bgm": True}
 
 
-async def apply_meta(d: Path, pid: str, pages: list | None = None, title: str | None = None) -> dict:
+async def apply_meta(d: Path, pid: str, pages: list | None = None, title: str | None = None,
+                     source: dict | None = None, recover: bool = False) -> dict:
     """Rewrite script.js with the server's META over what is there (and the given pages, when given)."""
+    change_pages = pages is not None
     async with lock(pid):
         p = store.get(pid)
-        cur = await engine.read_script(d) if (d / "script.js").exists() else {"META": {}, "PAGES": []}
+        try:
+            stored = await engine.read_script(d) if (d / 'script.js').exists() else {'META': {}, 'PAGES': []}
+        except engine.ToolError:
+            if not recover:
+                raise
+            history.record(d, 'script', history.json_content({'raw': (d / 'script.js').read_text('utf-8')}),
+                           '恢复前保留（原文件无法读取，仅供复制）')
+            stored = {'META': {}, 'PAGES': []}
+        cur = source if source is not None else stored
         meta_cur, pages = cur["META"], (pages if pages is not None else cur["PAGES"])
         base = p.get("meta_base") or {}
         style = p["style"]
@@ -140,6 +172,10 @@ async def apply_meta(d: Path, pid: str, pages: list | None = None, title: str | 
         bed = bgm_sfx(p, pages)
         if bed:
             pages[0]["sfx"] = [bed, *(pages[0].get("sfx") or [])]
+        if change_pages:
+            if stored.get('PAGES'):
+                history.record(d, 'script', history.script_content(stored), '覆盖前保留')
+            history.record(d, 'script', history.script_content({'META': meta, 'PAGES': pages}), '保存口播')
         engine.write_script(d, meta, pages)
         return {"META": meta, "PAGES": pages}
 

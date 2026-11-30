@@ -1,4 +1,5 @@
-import { Component, useEffect, useState, type ReactNode } from 'react';
+import { Component, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import CodeMirror from '@uiw/react-codemirror';
 import { javascript } from '@codemirror/lang-javascript';
 import { json } from '@codemirror/lang-json';
@@ -40,28 +41,87 @@ export function ToastHost() {
 }
 
 // ── modal ──
-export function Modal({ title, icon, onClose, children, footer, size }: {
-  title: ReactNode; icon?: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; size?: 'narrow' | 'wide';
+let modalLocks = 0;
+let originalOverflow = '';
+export function Modal({ title, icon, onClose, children, footer, size, busy = false, dirty = false }: {
+  title: ReactNode; icon?: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode | ((close: () => void) => ReactNode);
+  size?: 'narrow' | 'wide'; busy?: boolean; dirty?: boolean;
 }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const keep = useRef<HTMLButtonElement>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
+  const backdropDown = useRef(false);
+  const titleId = useId();
+  const [confirming, setConfirming] = useState(false);
+  const requestClose = () => {
+    if (busy) return;
+    if (dirty) {
+      previousFocus.current = document.activeElement as HTMLElement;
+      setConfirming(true);
+    } else onClose();
+  };
+  const keepEditing = () => {
+    setConfirming(false);
+    requestAnimationFrame(() => {
+      const target = previousFocus.current;
+      if (target?.isConnected) target.focus();
+      else dialog.current?.querySelector<HTMLElement>('input, textarea, button:not(:disabled)')?.focus();
+    });
+  };
   useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', k);
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => { window.removeEventListener('keydown', k); document.body.style.overflow = prev; };
-  }, [onClose]);
-  return (
-    <div className="modal-bg" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={`modal ${size || ''}`} role="dialog" aria-modal="true">
+    const el = dialog.current!;
+    const opener = document.activeElement as HTMLElement | null;
+    if (modalLocks++ === 0) {
+      originalOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    el.showModal();
+    return () => {
+      el.close();
+      if (--modalLocks === 0) document.body.style.overflow = originalOverflow;
+      if (opener?.isConnected) opener.focus();
+    };
+  }, []);
+  useEffect(() => { if (confirming) keep.current?.focus(); }, [confirming]);
+  return createPortal(
+    <dialog ref={dialog} className="modal-bg" tabIndex={-1} aria-labelledby={titleId} aria-modal="true" aria-busy={busy}
+      onKeyDown={(e) => {
+        if (e.key !== 'Tab') return;
+        e.stopPropagation();
+        const el = e.currentTarget;
+        const focusable = Array.from(el.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), a[href], input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]',
+        )).filter((node) => node.tabIndex >= 0 && node.getClientRects().length > 0);
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (!first) { e.preventDefault(); el.focus(); }
+        else if (e.shiftKey && (document.activeElement === first || document.activeElement === el)) {
+          e.preventDefault(); last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || document.activeElement === el)) {
+          e.preventDefault(); first.focus();
+        }
+      }}
+      onCancel={(e) => { e.preventDefault(); e.stopPropagation(); if (confirming) keepEditing(); else requestClose(); }}
+      onPointerDown={(e) => { backdropDown.current = e.target === e.currentTarget; }}
+      onPointerUp={(e) => {
+        if (backdropDown.current && e.target === e.currentTarget && !confirming) requestClose();
+        backdropDown.current = false;
+      }}>
+      <div className={`modal ${size || ''}`}>
         <header>
           {icon && <span className="ico">{icon}</span>}
-          <h2>{title}</h2>
-          <button className="ghost icon" aria-label="关闭" onClick={onClose}><X /></button>
+          <h2 id={titleId}>{confirming ? '放弃未保存的修改？' : title}</h2>
+          <button type="button" className="ghost icon" aria-label="关闭弹窗" disabled={busy}
+            onClick={confirming ? keepEditing : requestClose}><X /></button>
         </header>
-        <div className="content">{children}</div>
-        {footer && <footer>{footer}</footer>}
+        {confirming && <div className="content"><p>关闭后，本次填写或修改的内容将丢失。</p></div>}
+        <div className="content" hidden={confirming}>{children}</div>
+        {confirming ? <footer>
+          <button type="button" ref={keep} onClick={keepEditing}>继续编辑</button>
+          <button type="button" className="danger" onClick={onClose}>放弃修改</button>
+        </footer> : footer && <footer>{typeof footer === 'function' ? footer(requestClose) : footer}</footer>}
       </div>
-    </div>
+    </dialog>, document.body,
   );
 }
 

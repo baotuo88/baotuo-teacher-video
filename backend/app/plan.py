@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from . import engine, film, llm, materials, prompts, settings, store, zh
+from . import task_config, engine, film, llm, materials, prompts, store, zh
 from .jobs import Job, Stop
 from .llm import Msg
 
@@ -15,7 +15,7 @@ SCRIPT_FIXES = 2
 
 
 def _prefs() -> str:
-    return settings.load().get("preferences", "")
+    return task_config.current().get("preferences", "")
 
 
 def normalize_storyboard(sb: dict, p: dict) -> dict:

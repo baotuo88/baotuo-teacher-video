@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
-from . import auth, config, examples, llm, settings, styles, thumbs, voice
+from . import auth, config, examples, llm, model_catalog, settings, settings_schema, styles, thumbs, voice
 
 router = APIRouter(prefix="/api")
 
@@ -46,16 +46,31 @@ def get_settings() -> dict:
 def put_settings(payload: dict = Body(...)) -> dict:
     try:
         return settings.mask(settings.save(payload))
-    except settings.KeyNeeded as e:
+    except (settings.KeyNeeded, settings_schema.InvalidSettings) as e:
         raise HTTPException(400, str(e))
 
 
 @router.post("/settings/test-llm")
 async def test_llm(payload: dict = Body(default={})) -> dict:
+    cfg = dict(payload)
+    target = cfg.pop('target', 'main')
+    vision = cfg.pop('vision_test', False)
+    if target not in ('main', 'review') or not isinstance(vision, bool):
+        raise HTTPException(400, '测试目标或图片测试参数不正确')
     try:
-        return await llm.test(payload or None)
-    except Exception as e:  # noqa: BLE001 - shown to the user as is
+        settings_schema.check_patch({'llm': cfg}, settings.DEFAULTS)
+        settings_schema.validate(settings._merge(settings.load(), {'llm': cfg}))
+        return await llm.test(cfg or None, target=target, vision=vision)
+    except (llm.LLMError, settings.KeyNeeded, settings_schema.InvalidSettings) as e:
         raise HTTPException(400, str(e)[:600])
+
+
+@router.post("/settings/models")
+async def list_models(payload: dict = Body(default={})) -> dict:
+    try:
+        return await model_catalog.fetch(payload)
+    except (llm.LLMError, settings.KeyNeeded) as e:
+        raise HTTPException(400, str(e))
 
 
 @router.post("/settings/test-tts")

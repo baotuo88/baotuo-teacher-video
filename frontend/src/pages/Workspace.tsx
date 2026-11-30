@@ -2,10 +2,11 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom';
 import {
   AlertTriangle, Check, ChevronDown, ChevronLeft, ChevronUp, CircleAlert, Cpu, FileText, Film, FolderOpen,
-  Image as ImageIcon, LayoutList, Mic, MonitorPlay, Play, Settings2, Square, Terminal, X,
+  Image as ImageIcon, LayoutList, Mic, MonitorPlay, Play, ScanSearch, Settings2, Square, Terminal, X,
 } from 'lucide-react';
 import { api, coverThumb, fmtTime, P, type JobLog, type JobSummary, type Project } from '../api';
-import { PageBoundary, Spinner, Thumb, toast } from '../ui';
+import { Notice, PageBoundary, Spinner, Thumb, toast } from '../ui';
+import Preflight, { type PendingStage, type PreflightReport } from './Preflight';
 import Materials from './steps/Materials';
 import StoryboardStep from './steps/Storyboard';
 import ScriptStep from './steps/Script';
@@ -87,12 +88,25 @@ function JobDock({ pid, job, onEnd, onClose }: { pid: string; job: JobSummary; o
         )}
       </div>
       {open && (
+        <div>
+        {s.config_snapshot && <details className="task-config">
+          <summary>本次制作配置 · {s.config_snapshot.settings.llm.model}</summary>
+          <div className="kv small">
+            <span>创作模型</span><span>{s.config_snapshot.settings.llm.provider} / {s.config_snapshot.settings.llm.model}</span>
+            <span>审片模型</span><span>{s.config_snapshot.settings.llm.review_model || s.config_snapshot.settings.llm.model}</span>
+            <span>提示词版本</span><span className="mono">{s.config_snapshot.prompt_version}</span>
+            <span>配音</span><span>{s.config_snapshot.settings.tts.provider} / {s.config_snapshot.settings.tts.provider === 'openai' ? s.config_snapshot.settings.tts.openai_voice : s.config_snapshot.settings.tts.voice}</span>
+          </div>
+          <p className="small muted">模型、配音和制作参数在任务开始时固定；全局并发限制仍可实时调节。</p>
+          <details><summary>全部制作参数</summary><pre>{JSON.stringify(s.config_snapshot, null, 2)}</pre></details>
+        </details>}
         <pre className="log" ref={box}>
           {s.lines.length === 0 && <span className="ts">还没有输出</span>}
           {s.lines.map((l, i) => (
             <div key={i} className={l.level}><span className="ts">{fmtTime(Math.max(0, l.t - t0))}</span>{l.msg}</div>
           ))}
         </pre>
+        </div>
       )}
     </div>
   );
@@ -112,18 +126,29 @@ export default function Workspace() {
   const loc = useLocation();
   const [p, setP] = useState<Project | null>(null);
   const [err, setErr] = useState('');
+  const [pending, setPending] = useState<PendingStage | null>(null);
+  const [starting, setStarting] = useState(false);
+  const launching = useRef(false);
   const [job, setJob] = useState<JobSummary | null>(null);
   const [lastJob, setLastJob] = useState<JobSummary | null>(null);
+  const reloadSequence = useRef(0);
   const reload = useCallback(async () => {
+    const sequence = ++reloadSequence.current;
     try {
       const x = await api.get<Project>(P(pid));
+      if (sequence !== reloadSequence.current) return;
       setP(x);
+      setErr('');
       if (x.job) { setJob(x.job); setLastJob(x.job); } else setJob(null);
     } catch (e) {
-      setErr((e as Error).message);
+      if (sequence === reloadSequence.current) setErr((e as Error).message);
     }
   }, [pid]);
-  useEffect(() => { reload(); }, [reload]);
+  useEffect(() => {
+    setP(null); setErr(''); setJob(null); setLastJob(null);
+    reload();
+    return () => { reloadSequence.current++; };
+  }, [reload]);
   // while a job runs, the pages' states change under it
   useEffect(() => {
     if (!job) return;
@@ -131,17 +156,22 @@ export default function Workspace() {
     return () => clearInterval(t);
   }, [job, reload]);
 
-  const run = useCallback(async (path: string, body?: unknown) => {
-    try {
-      const j = await api.post<JobSummary>(`${P(pid)}/${path}`, body ?? {});
-      setJob(j);
-      setLastJob(j);
-    } catch (e) {
-      toast.err(e);
-    }
+  const start = useCallback(async (path: string, body?: unknown) => {
+    const j = await api.post<JobSummary>(`${P(pid)}/${path}`, body ?? {});
+    setJob(j); setLastJob(j);
   }, [pid]);
+  const run = useCallback(async (path: string, body?: unknown) => {
+    if (launching.current) return;
+    launching.current = true; setStarting(true);
+    try {
+      const report = await api.post<PreflightReport>(`${P(pid)}/preflight`, { action: path, options: body || {} });
+      if (!report.ok || report.checks.some((c) => c.status === 'warn')) setPending({ path, body, report });
+      else await start(path, body);
+    } catch (e) { toast.err(e); }
+    finally { launching.current = false; setStarting(false); }
+  }, [pid, start]);
 
-  if (err) return <div className="page"><div className="empty"><h3>打不开这个项目</h3><p>{err}</p><div className="row"><Link className="btn" to="/">回到项目</Link></div></div></div>;
+  if (err && !p) return <div className="page"><div className="empty"><h3>打不开这个项目</h3><p>{err}</p><div className="row"><button onClick={reload}>重试</button><Link className="btn" to="/">回到项目</Link></div></div></div>;
   if (!p) return <div className="page"><div className="row muted"><Spinner />加载中…</div></div>;
   const o = p.overview;
   const flagged = Object.values(p.pages).filter((x) => x.status === 'flagged' || x.status === 'failed').length;
@@ -167,7 +197,10 @@ export default function Workspace() {
   const autoLabel = o.film && !o.film_stale ? '检查并补全' : o.storyboard_status === 'draft' ? '确认分镜后继续' : '继续自动完成';
 
   return (
-    <C.Provider value={{ p, reload, run, busy: job?.status === 'running', job: job?.status === 'running' ? job : null }}>
+    <C.Provider value={{ p, reload, run, busy: starting || job?.status === 'running', job: job?.status === 'running' ? job : null }}>
+      {pending && <Preflight pid={pid} pending={pending} onClose={() => setPending(null)} onStart={async () => {
+        await start(pending.path, pending.body); setPending(null);
+      }} />}
       <div className="ws">
         <aside className="side">
           <Link to="/" className="back"><ChevronLeft />全部视频</Link>
@@ -196,15 +229,18 @@ export default function Workspace() {
             </NavLink>
           </nav>
           <div className="auto">
-            <button className="primary block" disabled={!!running}
+            <button className="block" disabled={!!running || starting} onClick={() => setPending({ path: 'auto', body: { skip_approval: false } })}><ScanSearch />制作前检查</button>
+            <button className="primary block" disabled={!!running || starting}
               title="把还没做的步骤依次做完，直到出片（分镜需要你先确认）"
               onClick={() => run('auto', { skip_approval: false })}>
               {running ? <><Spinner small />{job?.label}</> : <><Play fill="currentColor" />{autoLabel}</>}
             </button>
+            {!job && p.jobs?.length > 0 && <button className="ghost small block" onClick={() => setLastJob(p.jobs[0])}><Terminal />查看最近任务</button>}
             <div className="usage"><Cpu />模型 {p.usage.calls} 次 · {Math.round((p.usage.input + p.usage.output) / 1000)}k tokens</div>
           </div>
         </aside>
         <main className="ws-main">
+          {err && <Notice kind="warn"><span role="alert">{err}</span> · 暂时显示上次加载的内容。<button className="small" onClick={reload}>重试</button></Notice>}
           <PageBoundary resetKey={loc.pathname}>
           <Routes>
             <Route index element={<Navigate to={`/p/${pid}/${o.film ? 'film' : o.pages_drawn ? 'pages' : o.script ? 'voice' : o.storyboard ? 'storyboard' : 'materials'}`} replace />} />

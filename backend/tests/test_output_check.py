@@ -55,7 +55,7 @@ def test_render_checks_exact_outputs_before_recording(monkeypatch, tmp_path):
     meta = {'name': 'current', 'lang': 'en'}
     monkeypatch.setattr(produce.store, 'pdir', lambda pid: tmp_path)
     monkeypatch.setattr(produce.store, 'get', lambda pid: {'style': 'whiteboard'})
-    monkeypatch.setattr(produce.settings, 'load', lambda: {'render': {'fps': 24, 'workers': 1}})
+    monkeypatch.setattr(produce.task_config, 'current', lambda: {'render': {'fps': 24, 'workers': 1}})
     monkeypatch.setattr(produce.styles, 'is_webgl', lambda style: False)
     async def pages(*args): return [{'id': 'p01'}]
     async def ensure(*args): pass

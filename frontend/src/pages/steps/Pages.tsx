@@ -1,29 +1,49 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Code as CodeIcon, Grid3x3, Image as ImageIcon, Maximize2, Paintbrush, RefreshCw, ScanSearch, Send, Star, Wand2, WandSparkles,
 } from 'lucide-react';
 import { api, fileUrl, fmtDate, P, pageThumb, type PageState } from '../../api';
-import { Code, Empty, Lightbox, Modal, Notice, PageHeader, StatusTag, Thumb, toast } from '../../ui';
+import { Code, Empty, Lightbox, Modal, Notice, PageHeader, Spinner, StatusTag, Thumb, toast } from '../../ui';
+import VersionHistory from '../VersionHistory';
 import { useProject } from '../Workspace';
 
 function CodeModal({ pid, page, onClose, onSaved, busy }: { pid: string; page: string; onClose: () => void; onSaved: (check: boolean) => void; busy: boolean }) {
   const [code, setCode] = useState<string | null>(null);
-  useEffect(() => { api.get<{ code: string }>(`${P(pid)}/pages/${page}/code`).then((x) => setCode(x.code)).catch(toast.err); }, [pid, page]);
+  const [original, setOriginal] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const inFlight = useRef(false);
+  useEffect(() => {
+    let active = true;
+    api.get<{ code: string }>(`${P(pid)}/pages/${page}/code`).then((x) => {
+      if (active) { setCode(x.code); setOriginal(x.code); }
+    }).catch((e) => { if (active) setError((e as Error).message); });
+    return () => { active = false; };
+  }, [pid, page]);
   const save = async (check: boolean) => {
+    if (inFlight.current || code === null || busy) return;
+    inFlight.current = true;
+    setSaving(true);
+    setError('');
     try {
       await api.put(`${P(pid)}/pages/${page}/code`, { code });
+      setOriginal(code);
       toast.ok('已保存');
       onSaved(check);
-    } catch (e) { toast.err(e); }
+    } catch (e) { setError((e as Error).message); }
+    finally { inFlight.current = false; setSaving(false); }
   };
   return (
-    <Modal title={<span className="mono">pages/{page}.js</span>} icon={<CodeIcon />} size="wide" onClose={onClose} footer={<>
-      <span className="small muted grow">纯函数时间轴：不要用 Math.random / Date.now；颜色只写语义名。保存后预览立刻生效。</span>
-      <button onClick={onClose}>关闭</button>
-      <button disabled={busy || code === null} onClick={() => save(false)}>保存</button>
-      <button className="primary" disabled={busy || code === null} onClick={() => save(true)}><ScanSearch />保存并质检</button>
+    <Modal title={<span className="mono">pages/{page}.js</span>} icon={<CodeIcon />} size="wide" onClose={onClose}
+      busy={saving} dirty={code !== null && code !== original} footer={(close) => <>
+      <span className="small muted grow">{saving ? '正在保存…' : code !== null && code !== original ? '有未保存的修改。' : '保存后预览立刻生效。'} 颜色只写语义名。</span>
+      <VersionHistory pid={pid} kind="page" page={page} disabled={busy || saving || code === null || code !== original} onRestored={() => onSaved(false)} />
+      <button disabled={saving} onClick={close}>关闭</button>
+      <button disabled={busy || saving || code === null} onClick={() => save(false)}>{saving && <Spinner small />}保存</button>
+      <button className="primary" disabled={busy || saving || code === null} onClick={() => save(true)}><ScanSearch />保存并质检</button>
     </>}>
-      {code === null ? <div className="muted">加载中…</div> : <Code value={code} onChange={setCode} height="68vh" />}
+      {error && <div role="alert" className="mb"><Notice kind="err">{error}</Notice></div>}
+      {code === null ? <div className="muted">{error ? '加载失败，请关闭后重试。' : '加载中…'}</div> : <Code value={code} onChange={setCode} readOnly={saving} height="60dvh" />}
     </Modal>
   );
 }

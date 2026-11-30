@@ -137,3 +137,16 @@ def test_cancel_checks_project(client):
         j = client.portal.call(run)
         assert client.post(f"/api/projects/{b['id']}/jobs/{j.id}/cancel").status_code == 404
         assert client.post(f"/api/projects/{a['id']}/jobs/{j.id}/cancel").json() == {"ok": True}
+
+
+@pytest.mark.parametrize('with_job', [True, False])
+def test_restart_recovers_reviewing_page(with_job):
+    p = store.create({"topic": "restart"})
+    store.update(p["id"], {"jobs": [{"id": "interrupted", "status": "running"}] if with_job else [],
+                            "pages": {"p01": {"status": "reviewing"}, "p02": {"status": "done"}}})
+    Manager().recover()
+    recovered = store.get(p["id"])
+    if with_job:
+        assert recovered["jobs"][0]["status"] == "failed"
+    assert recovered["pages"]["p01"]["status"] == "failed"
+    assert recovered["pages"]["p02"]["status"] == "done"

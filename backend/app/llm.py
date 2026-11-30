@@ -7,13 +7,17 @@ import asyncio
 import base64
 import json
 import re
+import secrets
+import struct
+import tempfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from . import settings, store
+from . import task_config, settings, store
 
 
 class LLMError(RuntimeError):
@@ -186,7 +190,7 @@ def _http_error(status: int, body: str) -> LLMError:
 
 async def chat(system: str, msgs: list[Msg], *, review: bool = False, max_tokens: int | None = None,
                pid: str | None = None, log=None) -> Reply:
-    cfg = settings.load()["llm"]
+    cfg = task_config.current()["llm"]
     if not cfg.get("api_key"):
         raise LLMError("还没配置大模型：到「设置」里填 API Key")
     model = (cfg.get("review_model") or cfg["model"]) if review else cfg["model"]
@@ -268,23 +272,70 @@ def outside_blocks(text: str) -> str:
     return FENCE.sub("", text).strip()
 
 
-async def test(cfg_override: dict | None = None) -> dict:
-    """A tiny call to check the settings work."""
+def resolve_config(cfg_override: dict | None = None) -> dict:
+    """Resolve unsaved connection settings without moving a stored key to a new address."""
     s = settings.load()
     if cfg_override:
         over = {k: v for k, v in cfg_override.items() if v not in (None, "") and "•" not in str(v)}
         if "api_key" not in over:
             settings.check_key_kept(s, "llm", over.get("base_url"))
+        if "review_model" in cfg_override:
+            over["review_model"] = cfg_override["review_model"]
         s["llm"].update(over)
     cfg = s["llm"]
     if not cfg.get("api_key"):
         raise LLMError("没有 API Key")
+    return cfg
+
+
+def _vision_sample(path: Path) -> list[str]:
+    """A random, text-free PNG challenge, using only the standard library."""
+    palette = {"red": (240, 20, 20), "green": (20, 190, 20), "blue": (20, 20, 240),
+               "yellow": (245, 230, 10), "black": (0, 0, 0), "white": (255, 255, 255)}
+    names = secrets.SystemRandom().sample(list(palette), 3)
+    row = b"\x00" + b"".join(bytes(palette[name]) * 80 for name in names)
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack('!I', len(data)) + kind + data + struct.pack('!I', zlib.crc32(kind + data))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b'IHDR', struct.pack('!2I5B', 240, 80, 8, 2, 0, 0, 0))
+                     + chunk(b'IDAT', zlib.compress(row * 80)) + chunk(b'IEND', b''))
+    return names
+
+
+async def test(cfg_override: dict | None = None, *, target: str = "main", vision: bool = False) -> dict:
+    """User-triggered small call; a catalogue entry alone is not a capability test."""
+    cfg = resolve_config(cfg_override)
+    model = (cfg.get("review_model") or cfg["model"]) if target == "review" else cfg["model"]
+    cfg = dict(cfg, timeout=min(float(cfg.get("timeout") or 30), 30), temperature=0)
     call = _call_anthropic if cfg["provider"] == "anthropic" else _call_openai
-    r = Reply("")
-    for _ in range(3):
-        r = await call(cfg, cfg["model"], "You answer in one short line.", [Msg("user", "回复：连接成功")], 300)
-        if r.text.strip():
-            break
+    with tempfile.TemporaryDirectory(prefix='btv-model-test-') as temp:
+        expected = None
+        msg = Msg("user", "回复：连接成功")
+        if vision:
+            image = Path(temp) / 'sample.png'
+            expected = _vision_sample(image)
+            msg = Msg("user", 'Read the three colored blocks from left to right. Return only JSON '
+                      '{"colors":["color1","color2","color3"]}. Use English lowercase color names.', [image])
+        try:
+            async with asyncio.timeout(45):
+                r = await call(cfg, model, "Answer briefly and follow the requested format.", [msg], 300)
+        except TimeoutError:
+            raise LLMError("测试超时，请检查网络或稍后重试") from None
+        except (LLMError, httpx.HTTPError) as e:
+            # Relays sometimes echo request bodies (including credentials) in errors.
+            status = re.search(r'HTTP (\d{3})', str(e))
+            suffix = f"（HTTP {status[1]}）" if status else ""
+            raise LLMError(f"模型测试失败{suffix}：请检查接口、Key、模型权限及图片支持") from None
     if not r.text.strip():
-        raise LLMError("接口通了，但模型连续返回空内容")
-    return {"ok": True, "model": cfg["model"], "reply": r.text.strip().split("\n\n")[-1][-200:]}
+        raise LLMError("接口通了，但模型返回空内容")
+    ok = True
+    if expected is not None:
+        try:
+            answer = json_block(r.text)
+            ok = isinstance(answer, dict) and answer.get('colors') == expected
+        except ValueError:
+            ok = False
+    reply = r.text.strip().split("\n\n")[-1][-200:]
+    if cfg.get('api_key'):
+        reply = reply.replace(cfg['api_key'], '[已隐藏]')
+    return {"ok": ok, "model": model, "target": target, "vision": vision, "reply": reply,
+            "message": ("图片测试通过：正确识别本次测试图" if ok else "图片测试未通过：识别结果或回答格式不符，可重试；不会自动修改看图设置") if vision else "连接成功"}

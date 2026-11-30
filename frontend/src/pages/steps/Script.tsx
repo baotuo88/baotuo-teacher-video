@@ -2,7 +2,17 @@ import { useEffect, useState } from 'react';
 import { ArrowRight, ArrowUp, Check, Clock, FileCode, FileText, Film, MessageSquareText, Plus, RefreshCw, Send, Timer, Undo2, X } from 'lucide-react';
 import { api, cueText, fmtTime, P, type Cue, type ScriptPage, type Timeline } from '../../api';
 import { Code, DirectorNote, Empty, Notice, PageHeader, toast } from '../../ui';
+import { useDraft } from '../../drafts';
+import VersionHistory from '../VersionHistory';
 import { useProject } from '../Workspace';
+
+type ScriptDraft = { pages: ScriptPage[]; raw: string | null; rawBase: string | null };
+function isScriptDraft(value: unknown): value is ScriptDraft {
+  const d = value as ScriptDraft | null;
+  return !!d && (d.raw === null || typeof d.raw === 'string') && (d.rawBase === null || typeof d.rawBase === 'string')
+    && Array.isArray(d.pages) && d.pages.every((p) => !!p && typeof p.id === 'string' && Array.isArray(p.cues)
+      && p.cues.every((c) => typeof c === 'string' || (!!c && typeof c.t === 'string')));
+}
 
 export default function ScriptStep() {
   const { p, reload, run, busy } = useProject();
@@ -11,14 +21,30 @@ export default function ScriptStep() {
   const [raw, setRaw] = useState<string | null>(null);
   const [tl, setTl] = useState<Timeline | null>(null);
   const [fb, setFb] = useState('');
+  const [rawBase, setRawBase] = useState<string | null>(null);
+  const [editBase, setEditBase] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const serverBase = JSON.stringify(p.script.PAGES);
+  const rawDirty = raw !== null && raw !== rawBase;
+  const draft = useDraft<ScriptDraft>({ id: `${p.id}:script`, value: { pages, raw, rawBase }, base: editBase || serverBase,
+    dirty: dirty || rawDirty, valid: isScriptDraft, restore: (d) => {
+      setPages(d.pages); setRaw(d.raw); setRawBase(d.rawBase); setEditBase(serverBase);
+      setDirty(d.raw === null && JSON.stringify(d.pages) !== serverBase);
+    } });
+  const discard = () => {
+    if ((dirty || rawDirty) && !confirm('确定丢弃未保存的口播修改？')) return;
+    draft.clear(); setPages(p.script.PAGES); setRaw(null); setRawBase(null); setDirty(false);
+  };
   const loadTl = () => api.get<Timeline>(`${P(p.id)}/timeline`).then(setTl).catch(() => setTl(null));
   useEffect(() => { if (!dirty) setPages(p.script.PAGES); }, [p.script.PAGES]);
   useEffect(() => { if (p.overview.script) loadTl(); }, [p.overview.script, p.script]);
 
-  if (!p.overview.script) {
+  if (!p.overview.script && !dirty && raw === null) {
     return (
       <div className="stack">
-        <PageHeader eyebrow="第 3 步" title="口播" />
+        <PageHeader eyebrow="第 3 步" title="口播" actions={<VersionHistory pid={p.id} kind="script" disabled={busy} onRestored={reload} />} />
+        {draft.notice}
         <Empty icon={<FileText />} title={busy ? '导演正在写口播…' : '还没有口播'} actions={
           <button className="primary large" disabled={busy || !p.storyboard} onClick={() => run('script/generate')}>{p.storyboard ? <>写口播<ArrowRight /></> : '先完成分镜'}</button>}>
           口播是每一页要说的话，一句一个动画落点。分镜确认后，导演按分镜来写。
@@ -29,6 +55,7 @@ export default function ScriptStep() {
   const edit = (fn: (x: ScriptPage[]) => void) => {
     const n = structuredClone(pages);
     fn(n);
+    if (!dirty) setEditBase(serverBase);
     setPages(n);
     setDirty(true);
   };
@@ -36,21 +63,34 @@ export default function ScriptStep() {
     n[pi].cues[ci] = hold ? { t: text, hold } : text;
   });
   const save = async () => {
+    if (saving || busy) return;
+    setSaving(true);
     try {
       const r = await api.put<{ duration: number; voice: string }>(`${P(p.id)}/script`, { pages });
       toast.ok(`已保存，估算 ${fmtTime(r.duration)}${r.voice === 'stale' ? '，改过的句子需要重新配音' : ''}`);
-      setDirty(false);
+      draft.clear(); setDirty(false);
       await reload();
-    } catch (e) { toast.err(e); }
+    } catch (e) { toast.err(e); } finally { setSaving(false); }
   };
-  const openRaw = () => fetch(`/files/${p.id}/script.js`).then((r) => r.text()).then(setRaw).catch(toast.err);
+  const openRaw = async () => {
+    if (opening) return;
+    setOpening(true);
+    try {
+      const response = await fetch(`/files/${p.id}/script.js`, { cache: 'no-store' });
+      if (!response.ok) throw new Error('无法读取 script.js，请稍后重试');
+      const source = await response.text();
+      setRaw(source); setRawBase(source); setEditBase(serverBase);
+    } catch (e) { toast.err(e); } finally { setOpening(false); }
+  };
   const saveRaw = async () => {
+    if (saving || busy) return;
+    setSaving(true);
     try {
       await api.put(`${P(p.id)}/script`, { raw });
       toast.ok('script.js 已保存');
-      setRaw(null);
+      draft.clear(); setRaw(null); setRawBase(null); setDirty(false);
       await reload();
-    } catch (e) { toast.err(e); }
+    } catch (e) { toast.err(e); } finally { setSaving(false); }
   };
   const total = pages.reduce((n, pg) => n + pg.cues.length, 0);
   const chars = pages.reduce((n, pg) => n + pg.cues.reduce((m, c) => m + cueText(c).length, 0), 0);
@@ -59,25 +99,28 @@ export default function ScriptStep() {
   const next = p.overview.voice === 'off' ? ['pages/generate', '画画面'] : ['voice/generate', '配音'];
 
   const actions = raw !== null ? <>
-    <button onClick={() => setRaw(null)}><X />取消</button>
-    <button className="primary" onClick={saveRaw}><Check />保存 script.js</button>
+    <button onClick={discard}><X />取消</button>
+    <button className="primary" disabled={busy || saving} onClick={saveRaw}><Check />保存 script.js</button>
   </> : dirty ? (
     <div className="savebar">
       <span>有未保存的修改</span>
-      <button className="ghost small" onClick={() => { setPages(p.script.PAGES); setDirty(false); }}><Undo2 />撤销</button>
+      <button className="ghost small" onClick={discard}><Undo2 />撤销</button>
       <button className="primary small" disabled={busy} onClick={save}><Check />保存</button>
     </div>
   ) : <>
-    <button className="ghost" onClick={openRaw}><FileCode />编辑 script.js</button>
+    <VersionHistory pid={p.id} kind="script" disabled={busy} onRestored={reload} />
+    <button className="ghost" disabled={busy || opening} onClick={openRaw}><FileCode />编辑 script.js</button>
     <button className="primary" disabled={busy} onClick={() => run(next[0])}>{next[1]}<ArrowRight /></button>
   </>;
 
   return (
     <div className="stack">
+      {draft.notice}
+      <fieldset className="editor-fieldset stack" disabled={saving || draft.pending}>
       <PageHeader eyebrow="第 3 步" title="口播" sticky actions={actions}
         desc="一句一个动画落点（页面代码里的 P.c(i) 指第 i 句）。增删句子后，相关页面的动画时间会跟着移动，建议重画受影响的页。" />
 
-      {raw !== null ? <Code value={raw} onChange={setRaw} height="70vh" /> : <>
+      {raw !== null ? <Code value={raw} readOnly={saving || draft.pending} onChange={setRaw} height="70vh" /> : <>
         <div className="stats">
           <div className="stat"><div className="k"><Film />页数</div><div className="v">{pages.length}</div></div>
           <div className="stat"><div className="k"><MessageSquareText />句数</div><div className="v">{total}<small>{chars.toLocaleString()} 字</small></div></div>
@@ -130,10 +173,11 @@ export default function ScriptStep() {
           <textarea rows={2} placeholder="告诉导演怎么重写。例：语气再口语一点；第 3 页太长，压到 3 句" value={fb} onChange={(e) => setFb(e.target.value)} />
           <div className="bar-row">
             <span className="who"><RefreshCw />按意见整体重写口播（会覆盖当前内容）</span>
-            <button className="primary small" disabled={busy || !fb.trim()} onClick={() => confirm('会按分镜整体重写口播，覆盖当前内容，确定？') && run('script/generate', { feedback: fb })}><Send />重写口播</button>
+            <button className="primary small" disabled={busy || dirty || draft.pending || !fb.trim()} onClick={() => confirm('会按分镜整体重写口播，覆盖当前内容，确定？') && run('script/generate', { feedback: fb })}><Send />重写口播</button>
           </div>
         </div>
       </>}
+      </fieldset>
     </div>
   );
 }

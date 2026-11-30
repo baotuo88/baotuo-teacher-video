@@ -36,9 +36,10 @@ export default function InfoStep() {
       <PageHeader title="项目设置" sticky={dirty}
         actions={<>
           {dirty && <span className="small warn-text">有未保存的修改</span>}
-          <button className="primary" disabled={!dirty} onClick={save}><Check />保存</button>
+          <button className="primary" disabled={!dirty || busy} onClick={save}><Check />保存</button>
         </>} />
 
+      {busy && <p className="small muted">项目正在制作，结束后可保存项目设置。</p>}
       <Panel title="基本信息" icon={<FileText />}>
         <div className="col" style={{ gap: 16 }}>
           <div className="grid2">

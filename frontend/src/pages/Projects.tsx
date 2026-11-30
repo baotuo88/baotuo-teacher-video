@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { BookOpen, Clapperboard, FileArchive, GitBranch, Play, Plus, Search, Sparkles, WandSparkles } from 'lucide-react';
 import { api, exampleThumb, fileUrl, fmtAgo, fmtTime, type Card, type Example, type Style } from '../api';
-import { Empty, Field, Modal, Seg, StylePicker, Thumb, toast } from '../ui';
+import { Empty, Field, Modal, Notice, Seg, Spinner, StylePicker, Thumb, toast } from '../ui';
 
 const DURATIONS = [30, 60, 90, 120, 180, 300];
 type Kind = 'topic' | 'github' | 'example';
@@ -18,46 +18,57 @@ function NewProject({ onClose }: { onClose: () => void }) {
   const [styles, setStyles] = useState<Style[]>([]);
   const [examples, setExamples] = useState<Example[]>([]);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submitting = useRef(false);
   const [f, setF] = useState({ topic: '', audience: '', notes: '', text: '', url: '', repo: '', duration: 90, style: 'whiteboard', lang: 'zh' });
+  const initial = useRef(JSON.stringify(f));
+  const dirty = JSON.stringify(f) !== initial.current;
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
 
   useEffect(() => {
-    api.get<Style[]>('/api/styles').then(setStyles).catch(toast.err);
-    api.get<Example[]>('/api/examples').then(setExamples).catch(toast.err);
+    api.get<Style[]>('/api/styles').then(setStyles).catch((e) => setError(`画面风格加载失败：${(e as Error).message}`));
+    api.get<Example[]>('/api/examples').then(setExamples).catch((e) => setError(`样片加载失败：${(e as Error).message}`));
   }, []);
 
   const create = async (body: Record<string, unknown>) => {
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true);
+    setError('');
     try {
       const p = await api.post<{ id: string }>('/api/projects', body);
       // a new film starts with its storyboard; a sample film is complete already
-      if (!body.example) await api.post(`/api/projects/${p.id}/storyboard/generate`).catch(() => {});
+      if (!body.example) await api.post(`/api/projects/${p.id}/storyboard/generate`).catch((e) => toast.err(`视频已创建，分镜未启动：${(e as Error).message}`));
       nav(`/p/${p.id}/${body.example ? 'preview' : 'storyboard'}`);
     } catch (e) {
-      toast.err(e);
+      setError((e as Error).message);
+      submitting.current = false;
       setBusy(false);
     }
   };
   const submit = () => {
     if (tab === 'github') {
-      if (!/^https?:\/\/(www\.)?github\.com\/[^/]+\/[^/]+/.test(f.repo.trim())) return toast.err('填一个 GitHub 仓库地址，如 https://github.com/owner/repo');
+      if (!/^https?:\/\/(www\.)?github\.com\/[^/]+\/[^/]+/.test(f.repo.trim())) return setError('填一个 GitHub 仓库地址，如 https://github.com/owner/repo');
       const name = f.repo.trim().replace(/\/+$/, '').split('/').slice(-1)[0];
       return create({ kind: 'github', repo: f.repo.trim(), url: f.repo.trim(), topic: f.topic || `开源项目 ${name} 介绍`, title: name,
         audience: f.audience, notes: f.notes, duration: f.duration, style: f.style, lang: f.lang, text: f.text });
     }
-    if (!f.topic.trim() && !f.text.trim() && !f.url.trim()) return toast.err('至少写一个主题，或给一份素材');
+    if (!f.topic.trim() && !f.text.trim() && !f.url.trim()) return setError('至少写一个主题，或给一份素材');
     create({ topic: f.topic, title: f.topic.slice(0, 40), audience: f.audience, notes: f.notes, text: f.text, url: f.url,
       duration: f.duration, style: f.style, lang: f.lang });
   };
 
   return (
-    <Modal title="新建视频" icon={<WandSparkles />} size="wide" onClose={onClose} footer={tab !== 'example' ? (
+    <Modal title="新建视频" icon={<WandSparkles />} size="wide" onClose={onClose} dirty={dirty} busy={busy} footer={(close) => tab !== 'example' ? (
       <>
         <span className="small muted grow">创建后导演马上开始写分镜，你确认后再往下做。</span>
-        <button onClick={onClose}>取消</button>
-        <button className="primary" disabled={busy} onClick={submit}><Sparkles />{busy ? '创建中…' : '创建并生成分镜'}</button>
+        <button disabled={busy} onClick={close}>取消</button>
+        <button className="primary" disabled={busy} onClick={submit}>{busy ? <Spinner small /> : <Sparkles />}{busy ? '创建中…' : '创建并生成分镜'}</button>
       </>
     ) : <span className="small muted grow">样片打开就能预览，也可以在它的基础上改。</span>}>
+      {error && <div role="alert" className="mb"><Notice kind="err">{error}</Notice></div>}
+      {busy && <div className="row muted mb" role="status"><Spinner small />正在创建视频，请稍候…</div>}
+      <fieldset disabled={busy}>
       <div className="kinds">
         {KINDS.map(([k, name, sub, Icon]) => (
           <button key={k} type="button" className={`kind ${tab === k ? 'on' : ''}`} onClick={() => setTab(k)}>
@@ -108,6 +119,7 @@ function NewProject({ onClose }: { onClose: () => void }) {
           </Field>
         </div>
       )}
+      </fieldset>
     </Modal>
   );
 }

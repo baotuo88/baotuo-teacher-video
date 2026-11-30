@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import time
 import traceback
+from contextlib import contextmanager
 from typing import Any, Awaitable, Callable
 
 from fastapi import HTTPException
 
-from . import config, settings, store
+from . import config, settings, store, task_config
 
 KIND_NAMES = {
     "storyboard": "生成分镜", "storyboard_revise": "修改分镜", "script": "写口播", "voice": "配音",
@@ -36,6 +37,7 @@ class Job:
         self.error = ""
         self.result = ""
         self.progress: dict[str, Any] = {}
+        self.config_snapshot: dict = {}
         self.task: asyncio.Task | None = None
         self._f = None
         try:
@@ -66,7 +68,7 @@ class Job:
     def summary(self) -> dict:
         return {"id": self.id, "kind": self.kind, "label": self.label, "status": self.status,
                 "started": self.started, "ended": self.ended, "error": self.error, "result": self.result,
-                "progress": self.progress}
+                "progress": self.progress, "config_snapshot": self.config_snapshot}
 
     def close(self) -> None:
         if self._f:
@@ -96,6 +98,7 @@ class Limiter:
 
 class Manager:
     def __init__(self) -> None:
+        self.edits: set[str] = set()
         self.jobs: dict[str, Job] = {}
         self.running: dict[str, Job] = {}      # project id → its running job
         self._llm: Limiter | None = None
@@ -133,15 +136,46 @@ class Manager:
         for j in done[:max(0, len(done) - self.KEEP_FINISHED)]:
             del self.jobs[j.id]
 
-    def start(self, pid: str, kind: str, fn: Callable[[Job], Awaitable[str | None]], label: str = "") -> Job:
+    @contextmanager
+    def edit(self, pid: str):
+        """Reserve a project across awaited saves/restores, mutually exclusive with jobs."""
+        if self.current(pid) or pid in self.edits:
+            raise HTTPException(409, '项目正在制作或保存，请等待结束后再修改')
+        self.edits.add(pid)
+        try:
+            yield
+        finally:
+            self.edits.discard(pid)
+
+    def start(self, pid: str, kind: str, fn: Callable[[Job], Awaitable[str | None]], label: str = "", options: dict | None = None) -> Job:
+        if pid in self.edits:
+            raise HTTPException(409, '项目正在保存或恢复版本，请稍后再开始制作')
         if self.current(pid):
             raise HTTPException(409, f"这个项目正在{self.current(pid).label}，等它结束或先取消")
         self.prune()
+        snapshot = task_config.capture()
         job = Job(pid, kind, label)
+        job.config_snapshot = task_config.public(snapshot, options)
+        project = store.get(pid)
+        job.config_snapshot['project'] = {k: project[k] for k in ('style', 'lang', 'duration')}
+        voice_overrides = project.get('voice') or {}
+        job.config_snapshot['settings']['tts'].update({k: v for k, v in voice_overrides.items()
+            if k in job.config_snapshot['settings']['tts'] and v not in (None, '')})
         self.jobs[job.id] = job
         self.running[pid] = job
         job.log(f"开始：{job.label}")
-        job.task = asyncio.create_task(self._run(job, fn))
+        try:
+            store.update(pid, lambda d: d.update(jobs=([job.summary()] + d.get("jobs", []))[:30]))
+        except Exception:
+            self.running.pop(pid, None)
+            self.jobs.pop(job.id, None)
+            job.close()
+            raise
+        token = task_config._active.set(snapshot)
+        try:
+            job.task = asyncio.create_task(self._run(job, fn))
+        finally:
+            task_config._active.reset(token)
         return job
 
     async def _run(self, job: Job, fn: Callable[[Job], Awaitable[str | None]]) -> None:
@@ -175,6 +209,7 @@ class Manager:
                 store.update(job.pid, keep)
             except Exception:  # noqa: BLE001 - the project may have been deleted meanwhile
                 pass
+            task_config._active.set(None)
 
     def cancel(self, job_id: str) -> bool:
         j = self.jobs.get(job_id)
@@ -188,15 +223,18 @@ class Manager:
 
     def recover(self) -> None:
         """Jobs left 'running' by a restart did not finish."""
+        active = ('drawing', 'checking', 'reviewing', 'fixing', 'queued')
         for p in store.list_projects():
-            if any(j.get("status") == "running" for j in p.get("jobs", [])):
+            if any(j.get("status") == "running" for j in p.get("jobs", [])) or any(
+                pg.get('status') in active for pg in p.get('pages', {}).values()
+            ):
                 def fix(d: dict) -> None:
                     for j in d.get("jobs", []):
                         if j.get("status") == "running":
                             j["status"] = "failed"
                             j["error"] = "服务重启，任务中断"
                     for pg in d.get("pages", {}).values():
-                        if pg.get("status") in ("drawing", "checking", "fixing", "queued"):
+                        if pg.get("status") in active:
                             pg["status"] = "failed"
                             pg["note"] = "服务重启，任务中断"
                 store.update(p["id"], fix)

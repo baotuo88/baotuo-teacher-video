@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import shutil
+import tempfile
 from pathlib import Path
 
 from fastapi import APIRouter, Body, File, HTTPException, UploadFile
 
-from . import draw, engine, film, plan, produce, store, thumbs, voice
+from . import draw, engine, film, history, plan, preflight, produce, store, thumbs, voice
 from .jobs import manager
 
 router = APIRouter(prefix="/api/projects/{pid}")
 
 
-def _job(pid: str, kind: str, fn, label: str = "") -> dict:
+def _job(pid: str, kind: str, fn, label: str = "", options: dict | None = None) -> dict:
     store.pdir(pid)
-    return manager.start(pid, kind, fn, label).summary()
+    preflight.ensure(pid, kind, options)
+    return manager.start(pid, kind, fn, label, options=options).summary()
+
+
+@router.post('/preflight')
+async def check_preflight(pid: str, payload: dict = Body(default={})) -> dict:
+    action = payload.get('action', 'auto')
+    options = payload.get('options') or {}
+    if not isinstance(action, str) or not isinstance(options, dict):
+        raise HTTPException(400, 'action 需要是步骤名称，options 需要是参数对象')
+    return preflight.inspect(pid, preflight.kind_for(action), options)
 
 
 # ── storyboard ──
@@ -35,25 +46,27 @@ async def revise_storyboard(pid: str, payload: dict = Body(...)) -> dict:
 
 @router.put("/storyboard")
 async def put_storyboard(pid: str, payload: dict = Body(...)) -> dict:
-    d = store.pdir(pid)
-    p = store.get(pid)
-    sb = payload.get("storyboard")
-    if not isinstance(sb, dict):
-        raise HTTPException(400, "分镜应该是一个 JSON 对象")
-    sb = plan.normalize_storyboard(sb, p)
-    film.write_storyboard(d, sb)
-    issues = plan.own_storyboard_issues(sb, p) + await engine.storyboard_lint(d)
-    store.update(pid, {"storyboard_status": "draft", "storyboard_issues": issues})
-    return {"storyboard": sb, "issues": issues}
+    with manager.edit(pid):
+        d = store.pdir(pid)
+        p = store.get(pid)
+        sb = payload.get("storyboard")
+        if not isinstance(sb, dict):
+            raise HTTPException(400, "分镜应该是一个 JSON 对象")
+        sb = plan.normalize_storyboard(sb, p)
+        film.write_storyboard(d, sb)
+        issues = plan.own_storyboard_issues(sb, p) + await engine.storyboard_lint(d)
+        store.update(pid, {"storyboard_status": "draft", "storyboard_issues": issues})
+        return {"storyboard": sb, "issues": issues}
 
 
 @router.post("/storyboard/approve")
 async def approve(pid: str) -> dict:
-    d = store.pdir(pid)
-    if not film.read_storyboard(d):
-        raise HTTPException(400, "还没有分镜")
-    store.update(pid, {"storyboard_status": "approved"})
-    return {"ok": True}
+    with manager.edit(pid):
+        d = store.pdir(pid)
+        if not film.read_storyboard(d):
+            raise HTTPException(400, "还没有分镜")
+        store.update(pid, {"storyboard_status": "approved"})
+        return {"ok": True}
 
 
 # ── narration ──
@@ -67,35 +80,36 @@ async def gen_script(pid: str, payload: dict = Body(default={})) -> dict:
 @router.put("/script")
 async def put_script(pid: str, payload: dict = Body(...)) -> dict:
     """{ pages: [...] } (the cue table) or { raw: "script.js source" }."""
-    d = store.pdir(pid)
-    if manager.current(pid):
-        raise HTTPException(409, "有任务在跑，等它结束再改口播")
-    if "raw" in payload:
-        f = d / "script.js"
-        backup = f.read_text("utf-8") if f.exists() else ""
-        f.write_text(str(payload["raw"]), "utf-8")
-        try:
-            data = await engine.read_script(d)
-        except engine.ToolError as e:
-            f.write_text(backup, "utf-8")
-            raise HTTPException(400, str(e))
-        pages = data["PAGES"]
-    else:
-        pages = payload.get("pages")
-        if not isinstance(pages, list):
-            raise HTTPException(400, "pages 应该是数组")
+    with manager.edit(pid):
+        d = store.pdir(pid)
+        if manager.current(pid):
+            raise HTTPException(409, "有任务在跑，等它结束再改口播")
+        source = None
+        if "raw" in payload:
+            # Parse in isolation: invalid raw JavaScript never replaces the live narration.
+            with tempfile.TemporaryDirectory(prefix='script-', dir=d / '.studio') as temp:
+                candidate = Path(temp)
+                (candidate / 'script.js').write_text(str(payload['raw']), 'utf-8')
+                try:
+                    source = await engine.read_script(candidate, cache=False)
+                except engine.ToolError as e:
+                    raise HTTPException(400, str(e))
+            pages = source.get('PAGES')
+            if not isinstance(source.get('META'), dict):
+                raise HTTPException(400, 'META 应该是一个对象')
+        else:
+            pages = payload.get('pages')
+        film.validate_pages(pages)
         for pg in pages:
-            if not isinstance(pg, dict) or not str(pg.get("id", "")).strip():
-                raise HTTPException(400, "每一页都要有 id")
-            pg["cues"] = [c for c in (pg.get("cues") or []) if engine.cue_text(c).strip()]
-    await film.apply_meta(d, pid, pages, title=payload.get("title"))
-    store.update(pid, {"script_written": True})
-    tl = await engine.timeline(d)
-    try:
-        await engine.script_tool(d)
-    except engine.ToolError:
-        pass
-    return {"duration": tl.get("duration"), "voice": film.voice_status(d, store.get(pid), pages)}
+            pg['cues'] = [c for c in pg.get('cues', []) if engine.cue_text(c).strip()]
+        await film.apply_meta(d, pid, pages, title=payload.get('title'), source=source)
+        store.update(pid, {"script_written": True})
+        tl = await engine.timeline(d)
+        try:
+            await engine.script_tool(d)
+        except engine.ToolError:
+            pass
+        return {"duration": tl.get("duration"), "voice": film.voice_status(d, store.get(pid), pages)}
 
 
 @router.get("/timeline")
@@ -180,14 +194,15 @@ async def page_code(pid: str, page: str) -> dict:
 
 @router.put("/pages/{page}/code")
 async def put_page_code(pid: str, page: str, payload: dict = Body(...)) -> dict:
-    d = store.pdir(pid)
-    if manager.current(pid):
-        raise HTTPException(409, "有任务在跑，等它结束再改")
-    ok, why = await draw.save_code(None, d, pid, page, str(payload.get("code") or ""))
-    if not ok:
-        raise HTTPException(400, why)
-    store.set_page(pid, page, status="edited")
-    return {"ok": True}
+    with manager.edit(pid):
+        d = store.pdir(pid)
+        if manager.current(pid):
+            raise HTTPException(409, "有任务在跑，等它结束再改")
+        ok, why = await draw.save_code(None, d, pid, page, str(payload.get("code") or ""))
+        if not ok:
+            raise HTTPException(400, why)
+        store.set_page(pid, page, status="edited")
+        return {"ok": True}
 
 
 @router.post("/pages/{page}/redo")
@@ -210,7 +225,7 @@ async def refresh_thumbs(pid: str) -> dict:
 async def film_check(pid: str, payload: dict = Body(default={})) -> dict:
     fix = bool((payload or {}).get("fix"))
     det = bool((payload or {}).get("determinism"))
-    return _job(pid, "check", lambda j: draw.film_check_job(j, fix, det))
+    return _job(pid, "check", lambda j: draw.film_check_job(j, fix, det), options=payload)
 
 
 # ── film ──
@@ -219,7 +234,7 @@ async def film_check(pid: str, payload: dict = Body(default={})) -> dict:
 async def render(pid: str, payload: dict = Body(default={})) -> dict:
     p = payload or {}
     return _job(pid, "render", lambda j: produce.render_job(j, p.get("fps"), p.get("workers"), p.get("subs", True),
-                                                            bool(p.get("draft"))))
+                                                            bool(p.get("draft"))), options=p)
 
 
 @router.post("/render/clear-cache")
@@ -240,7 +255,7 @@ async def publish(pid: str) -> dict:
 @router.post("/auto")
 async def auto(pid: str, payload: dict = Body(default={})) -> dict:
     p = payload or {}
-    return _job(pid, "auto", lambda j: produce.auto_job(j, bool(p.get("skip_approval")), bool(p.get("draft"))))
+    return _job(pid, "auto", lambda j: produce.auto_job(j, bool(p.get("skip_approval")), bool(p.get("draft"))), options=p)
 
 
 @router.delete("/outputs/{name}")

@@ -5,20 +5,18 @@ does differently: no tools, answers come back as text and the server writes the 
 from __future__ import annotations
 
 import re
-from functools import lru_cache
 from pathlib import Path
 
-from . import config, styles
+from . import config, styles, task_config
 
 
-@lru_cache(maxsize=16)
 def _read(name: str) -> str:
-    return (config.PROMPTS_DIR / name).read_text("utf-8")
+    return task_config.read(config.PROMPTS_DIR / name)
 
 
 def grammar(style: str) -> str:
     f = config.ENGINE_DIR / "styles" / style / "GRAMMAR.md"
-    return f.read_text("utf-8") if f.exists() else f"Style: {style} ({styles.name(style)}). Quiet paper, ink lines, light washes; one accent colour at a time."
+    return task_config.read(f) if task_config.exists(f) else f"Style: {style} ({styles.name(style)}). Quiet paper, ink lines, light washes; one accent colour at a time."
 
 
 def preferences_section(p: str) -> str:
@@ -38,7 +36,7 @@ def _clean(doc: str) -> str:
 
 
 def component_docs(f: Path) -> list[str]:
-    src = f.read_text("utf-8")
+    src = task_config.read(f)
     out = []
     for m in _DOC.finditer(src):
         doc = re.sub(r"^\w+\([^)]*\)\s*[—:-]?\s*", "", _clean(m.group(1)))
@@ -52,11 +50,10 @@ def component_docs(f: Path) -> list[str]:
     return out
 
 
-@lru_cache(maxsize=1)
 def lib_docs() -> str:
     parts = ["# The component library: signatures", "Every file of engine/lib/ with its components' signatures and notes "
              "(what LIB.md lists, in full). To use one, name its file on the first line of the page (see the end of this prompt)."]
-    for f in sorted((config.ENGINE_DIR / "lib").glob("*.js")):
+    for f in task_config.files(config.ENGINE_DIR / "lib", "*.js"):
         d = component_docs(f)
         if d:
             parts += [f"## {f.name}", *d]
@@ -65,9 +62,7 @@ def lib_docs() -> str:
 
 def _example_page(style: str) -> tuple[str, str] | None:
     d = config.ENGINE_DIR / "styles" / style / "example" / "pages"
-    if not d.exists():
-        return None
-    pages = [(f.stem, f.read_text("utf-8")) for f in sorted(d.glob("*.js"))]
+    pages = [(f.stem, task_config.read(f)) for f in task_config.files(d, "*.js")]
     short = [p for p in pages if p[1].count("\n") <= 30]
     if not short:
         return None
@@ -77,9 +72,9 @@ def _example_page(style: str) -> tuple[str, str] | None:
 def page_pack(style: str) -> str:
     parts = ["# This film's components and worked example (ready for you)",
              "These components are already registered for this film: call them directly as `P.xxx(...)`."]
-    for e in styles.extras(style):
+    for e in styles.STYLE_EXTRAS.get(style, [f"engine/styles/{style}/kit.js"]):
         f = config.ENGINE_DIR / e.removeprefix("engine/")
-        if f.exists():
+        if task_config.exists(f):
             d = component_docs(f)
             if d:
                 parts += [f"## {f.name}", *d]

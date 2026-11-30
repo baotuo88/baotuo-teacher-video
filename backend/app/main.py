@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from . import auth, config, engine, routes_projects, routes_settings, routes_stages, store, thumbs
+from . import auth, config, engine, routes_history, routes_projects, routes_settings, routes_stages, store, thumbs
 from .jobs import manager
 
 mimetypes.add_type("text/javascript", ".js")
@@ -56,6 +56,7 @@ async def guard(request: Request, call_next):
 app.include_router(routes_settings.router)
 app.include_router(routes_projects.router)
 app.include_router(routes_stages.router)
+app.include_router(routes_history.router)
 
 
 @app.get("/files/{pid}/{rel:path}")

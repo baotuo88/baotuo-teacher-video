@@ -117,14 +117,14 @@ def read_script_cmd(d: Path) -> list[str]:
 _script_cache: dict[str, tuple[tuple, str]] = {}
 
 
-async def read_script(d: Path) -> dict:
+async def read_script(d: Path, *, cache: bool = True) -> dict:
     f = d / "script.js"
     try:
         st = f.stat()
     except FileNotFoundError:
         return {"META": {}, "PAGES": []}
     ident = (st.st_ino, st.st_mtime_ns, st.st_size)
-    hit = _script_cache.get(str(f))
+    hit = _script_cache.get(str(f)) if cache else None
     if hit and hit[0] == ident:
         return json.loads(hit[1])
     code, out, err = await run(read_script_cmd(d), d, 30, env={"PATH": os.environ.get("PATH", "")})
@@ -133,7 +133,8 @@ async def read_script(d: Path) -> dict:
         raise ToolError(f"读取 script.js 失败：{(err or out)[:400]}")
     if data.get("error"):
         raise ToolError(f"script.js 有语法错误：{data['error']}")
-    _script_cache[str(f)] = (ident, json.dumps(data, ensure_ascii=False))
+    if cache:
+        _script_cache[str(f)] = (ident, json.dumps(data, ensure_ascii=False))
     return data
 
 

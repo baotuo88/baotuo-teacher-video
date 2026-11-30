@@ -197,31 +197,32 @@ async def get_project(pid: str) -> dict:
 
 @router.patch("/{pid}")
 async def patch(pid: str, payload: dict = Body(...)) -> dict:
-    d = store.pdir(pid)
-    fields = {k: v for k, v in payload.items() if k in EDITABLE}
-    if "style" in fields and not styles.exists(fields["style"]):
-        raise HTTPException(400, "没有这个风格")
-    if "duration" in fields:
-        fields["duration"] = max(20, min(600, int(fields["duration"] or 90)))
-    if "voice" in fields:
-        fields["voice"] = {k: v for k, v in (fields["voice"] or {}).items()
-                           if k in ("provider", "voice", "speed", "openai_model", "openai_voice")}
-    store.update(pid, fields)
-    if (d / "script.js").exists() and ({"style", "lang", "title", "voice"} & fields.keys()):
-        await film.apply_meta(d, pid, title=fields.get("title"))
-    if "cover" in fields:
-        cover = d / "cover.json"
-        if fields["cover"]:
-            cover.write_text(json.dumps({"page": fields["cover"]}), "utf-8")
-        else:
-            cover.unlink(missing_ok=True)
-    return store.get(pid)
+    with manager.edit(pid):
+        d = store.pdir(pid)
+        fields = {k: v for k, v in payload.items() if k in EDITABLE}
+        if "style" in fields and not styles.exists(fields["style"]):
+            raise HTTPException(400, "没有这个风格")
+        if "duration" in fields:
+            fields["duration"] = max(20, min(600, int(fields["duration"] or 90)))
+        if "voice" in fields:
+            fields["voice"] = {k: v for k, v in (fields["voice"] or {}).items()
+                               if k in ("provider", "voice", "speed", "openai_model", "openai_voice")}
+        store.update(pid, fields)
+        if (d / "script.js").exists() and ({"style", "lang", "title", "voice"} & fields.keys()):
+            await film.apply_meta(d, pid, title=fields.get("title"))
+        if "cover" in fields:
+            cover = d / "cover.json"
+            if fields["cover"]:
+                cover.write_text(json.dumps({"page": fields["cover"]}), "utf-8")
+            else:
+                cover.unlink(missing_ok=True)
+        return store.get(pid)
 
 
 @router.delete("/{pid}")
 def delete(pid: str) -> dict:
-    if manager.current(pid):
-        raise HTTPException(409, "项目有任务在跑，先取消")
+    if manager.current(pid) or pid in manager.edits:
+        raise HTTPException(409, "项目正在制作、保存或恢复版本，请等待结束后再删除")
     store.delete(pid)
     return {"ok": True}
 

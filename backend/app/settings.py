@@ -7,7 +7,7 @@ import json
 import os
 from typing import Any
 
-from . import config
+from . import config, settings_schema
 
 DEFAULTS: dict[str, Any] = {
     "llm": {
@@ -121,6 +121,7 @@ def load() -> dict:
 
 def save(new: dict) -> dict:
     """Merge `new` over the stored settings. A secret sent back masked (or empty) keeps the stored value."""
+    settings_schema.check_patch(new, DEFAULTS)
     cur = {}
     if config.SETTINGS_FILE.exists():
         try:
@@ -128,6 +129,7 @@ def save(new: dict) -> dict:
         except json.JSONDecodeError:
             cur = {}
     merged = _merge(_merge(DEFAULTS, cur), new)
+    merged = settings_schema.validate(merged)
     before = load()
     for sec, key in SECRET_FIELDS:
         v = (new.get(sec) or {}).get(key)
